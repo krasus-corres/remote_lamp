@@ -1,0 +1,55 @@
+# Home Assistant 设备别名、家庭成员与自动化模式配置模板
+# 使用方式：复制本文件为 devices.yaml，并将下方 entity_id 替换为你自己 Home Assistant 中的真实实体 ID。
+# 支持热重载：修改 devices.yaml 后无需重启服务。
+
+household:
+  # 家庭成员名单（支持单人/双人/多人）
+  # - 离家关灯（AND）：所有登记成员均为 AWAY 时触发 leave_home
+  # - 回家开灯（OR）：原本全员 AWAY（无人），首位成员回家时触发 arrive_home
+  members:
+    - 我
+    - 老婆
+  # 可选：手动填写成员手机的局域网固定 IP；留空也完全可用（新版鸿蒙 App 会自动上报并由服务端动态学习）
+  lan_devices:
+    我: ""
+    老婆: ""
+  # 局域网巡检基础间隔（秒）与全员 Wi-Fi 连续离线确认宽限期（默认 600 秒 = 10 分钟）
+  lan_poll_interval_seconds: 30
+  lan_offline_grace_seconds: 600
+
+devices:
+  # === 客厅 ===
+  客厅大灯: light.living_room_main_light
+  电梯: switch.home_elevator_pulse_button
+  客厅空调: climate.living_room_ac
+
+  # === 卧室 / 书房 / 衣帽间 ===
+  主卧灯: light.master_bedroom_light
+  书房灯: light.study_room_light
+  衣帽间灯: light.closet_room_light
+  主卧空调: climate.master_bedroom_ac
+  书房空调: climate.study_room_ac
+  衣帽间空调: climate.closet_room_ac
+
+  # === 阳台 ===
+  晒龟灯: switch.balcony_turtle_lamp
+
+modes:
+  # 离家模式：关闭全屋照明灯与空调（电梯与晒龟灯不参与自动离家/回家，仅支持语音或手动控制）
+  leave_home:
+    turn_off:
+      - 客厅大灯
+      - 主卧灯
+      - 书房灯
+      - 衣帽间灯
+      - 客厅空调
+      - 主卧空调
+      - 书房空调
+      - 衣帽间空调
+    turn_on: []
+
+  # 回家模式：仅开启客厅大灯，其余留给用户手动控制
+  arrive_home:
+    turn_on:
+      - 客厅大灯
+    turn_off: []

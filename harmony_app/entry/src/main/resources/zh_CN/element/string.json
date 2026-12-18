@@ -1,0 +1,24 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "人车家地理围栏自动化触发模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "监控离家与回家距离并自动触发飞书控灯指令"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "人车家灯控"
+    },
+    {
+      "name": "reason_location",
+      "value": "用于获取当前位置以计算与家的距离，判断是否触发离家关灯或回家开灯"
+    },
+    {
+      "name": "reason_background_location",
+      "value": "用于在锁屏或后台驾车出行时持续监控距家距离，自动触发离家关灯与回家开灯"
+    }
+  ]
+}

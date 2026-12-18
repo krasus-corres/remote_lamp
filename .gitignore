@@ -1,0 +1,28 @@
+# 本地敏感凭证与真实设备清单（绝不提交到 Git）
+.env
+devices.yaml
+household_state.json
+
+# 运行环境、持久化数据、离线模型与语音缓存
+.venv/
+ha_config/
+.voice_cache/
+asr_models/
+__pycache__/
+*.pyc
+*.pyo
+*.log
+
+# HarmonyOS DevEco Studio 构建产物与本地签名密钥
+harmony_app/.hvigor/
+harmony_app/.idea/
+harmony_app/oh_modules/
+harmony_app/entry/oh_modules/
+harmony_app/build/
+harmony_app/entry/build/
+harmony_app/local.properties
+*.p12
+*.p7b
+*.cer
+*.csr
+*.keystore

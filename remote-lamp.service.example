@@ -1,0 +1,19 @@
+[Unit]
+Description=Remote Lamp Feishu Long-Connection & Voice Control Bot
+After=network-online.target docker.service ollama.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<YOUR_USER>
+Group=<YOUR_USER>
+WorkingDirectory=/path/to/remote_lamp
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/path/to/remote_lamp/.venv/bin/python -u /path/to/remote_lamp/feishu_bot.py
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
