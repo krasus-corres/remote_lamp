@@ -224,18 +224,66 @@ class CommandRouter:
             if catalog.members and user and not bypass_household and resolved in ("leave_home", "arrive_home"):
                 target_zone = "AWAY" if resolved == "leave_home" else "HOME"
                 calibration_notes: list[str] = []
-                # 每次收到任意成员的离家/回家事件前，立即对其他已学习或配置局域网 IP 的成员做实时 Wi-Fi 强校准
-                effective_lan = self._household.get_effective_lan_devices(catalog.lan_devices)
-                if effective_lan and not dry_run:
-                    other_members = [m for m in catalog.members if m != user and effective_lan.get(m)]
-                    if other_members:
-                        probe_res = probe_members_lan(effective_lan, other_members, aggressive=True)
-                        calibration_notes = self._household.calibrate_members_on_event(
+
+                if not dry_run:
+                    router_states: dict[str, bool | None] = {}
+                    if catalog.router_trackers:
+                        try:
+                            router_states = self._ha.get_router_tracker_states(
+                                catalog.router_trackers,
+                                list(catalog.members),
+                            )
+                        except Exception:
+                            router_states = {}
+
+                    # 防室内漂移双保险：若华为路由器确认发送者本人此刻仍真实连在家里 Wi-Fi，拦截误报离家！
+                    if resolved == "leave_home" and not force and router_states.get(user) is True:
+                        self._household.calibrate_members_on_event(
                             members=catalog.members,
-                            probe_results=probe_res,
-                            offline_grace_seconds=catalog.lan_offline_grace_seconds,
-                            exclude_user=user,
+                            probe_results={user: True},
+                            offline_grace_seconds=0,
+                            exclude_user=None,
                             persist=True,
+                            authoritative=True,
+                        )
+                        return RouteResponse(
+                            True,
+                            f"🛡️ 收到「{user}」离家围栏事件，但华为路由器确认其当前仍连接家庭 Wi-Fi，判定为室内漂移已拦截，**不关灯**。",
+                        )
+
+                    # 优先用权威华为路由器校准其他成员；未配置路由器的成员回退到局域网 IP 探测
+                    router_others = {
+                        m: val
+                        for m, val in router_states.items()
+                        if m != user and val is not None
+                    }
+                    if router_others:
+                        calibration_notes.extend(
+                            self._household.calibrate_members_on_event(
+                                members=catalog.members,
+                                probe_results=router_others,
+                                offline_grace_seconds=catalog.router_offline_grace_seconds,
+                                exclude_user=user,
+                                persist=True,
+                                authoritative=True,
+                            )
+                        )
+
+                    effective_lan = self._household.get_effective_lan_devices(catalog.lan_devices)
+                    fallback_members = [
+                        m for m in catalog.members if m != user and m not in router_others and effective_lan.get(m)
+                    ]
+                    if fallback_members:
+                        probe_res = probe_members_lan(effective_lan, fallback_members, aggressive=True)
+                        calibration_notes.extend(
+                            self._household.calibrate_members_on_event(
+                                members=catalog.members,
+                                probe_results=probe_res,
+                                offline_grace_seconds=catalog.lan_offline_grace_seconds,
+                                exclude_user=user,
+                                persist=True,
+                                authoritative=False,
+                            )
                         )
 
                 decision = self._household.update_member(
@@ -288,7 +336,10 @@ class CommandRouter:
             return RouteResponse(True, self._format_catalog(catalog))
 
         if cmd in ("household", "members"):
-            return RouteResponse(True, self._household.format_status(catalog.members, catalog.lan_devices))
+            return RouteResponse(
+                True,
+                self._household.format_status(catalog.members, catalog.lan_devices, catalog.router_trackers),
+            )
 
         return RouteResponse(False, "未识别的 JSON 指令，请提供 event=geofence 或 cmd=mode/device/status/list/household。")
 
@@ -593,14 +644,48 @@ class CommandRouter:
             return RouteResponse(True, self._format_catalog(catalog))
 
         if lower in ("家庭", "成员", "家庭状态", "成员状态", "查家庭", "household", "members"):
-            return RouteResponse(True, self._household.format_status(catalog.members, catalog.lan_devices))
+            return RouteResponse(
+                True,
+                self._household.format_status(catalog.members, catalog.lan_devices, catalog.router_trackers),
+            )
 
-        if lower in ("校准", "wifi校准", "查wifi", "局域网校准"):
+        if lower in ("校准", "wifi校准", "查wifi", "局域网校准", "路由器校准"):
+            if catalog.router_trackers:
+                try:
+                    router_states = self._ha.get_router_tracker_states(catalog.router_trackers, list(catalog.members))
+                except Exception as exc:
+                    return RouteResponse(False, f"读取华为路由器状态失败：{exc}")
+                valid_bools = {k: v for k, v in router_states.items() if v is not None}
+                notes = self._household.calibrate_members_on_event(
+                    members=catalog.members,
+                    probe_results=valid_bools,
+                    offline_grace_seconds=catalog.router_offline_grace_seconds,
+                    exclude_user=None,
+                    persist=not dry_run,
+                    authoritative=True,
+                )
+                probe_lines = []
+                for name in catalog.members:
+                    if name not in router_states:
+                        continue
+                    val = router_states[name]
+                    st_str = "🟢 路由器在线" if val is True else ("⚫ 路由器断连" if val is False else "🟡 路由器暂不可用")
+                    probe_lines.append(f"- {name}：{st_str}")
+                body = "📡 华为路由器实时校准完成：\n" + "\n".join(probe_lines)
+                if notes:
+                    body += "\n" + "\n".join(notes)
+                body += "\n\n" + self._household.format_status(
+                    catalog.members,
+                    catalog.lan_devices,
+                    catalog.router_trackers,
+                )
+                return RouteResponse(True, body)
+
             effective_lan = self._household.get_effective_lan_devices(catalog.lan_devices)
             if not effective_lan:
                 return RouteResponse(
                     True,
-                    "暂未学习到任何成员的家庭 Wi-Fi IP。请两部手机升级新版 App 后在家打开一次，服务端将自动学习并记录。",
+                    "暂未配置华为路由器追踪实体，也未学习到成员 Wi-Fi IP。请先在 HA 添加华为路由器集成或在家打开一次手机 App。",
                 )
             probe_res = probe_members_lan(effective_lan, list(catalog.members), aggressive=True)
             notes = self._household.calibrate_members_on_event(
@@ -609,6 +694,7 @@ class CommandRouter:
                 offline_grace_seconds=catalog.lan_offline_grace_seconds,
                 exclude_user=None,
                 persist=not dry_run,
+                authoritative=False,
             )
             probe_lines = [
                 f"- {name}（{effective_lan[name]}）：{'🟢 Wi-Fi在线' if ok else '⚫ Wi-Fi离线'}"
@@ -617,7 +703,7 @@ class CommandRouter:
             body = "📶 实时局域网 Wi-Fi 校准完成：\n" + "\n".join(probe_lines)
             if notes:
                 body += "\n" + "\n".join(notes)
-            body += "\n\n" + self._household.format_status(catalog.members, catalog.lan_devices)
+            body += "\n\n" + self._household.format_status(catalog.members, catalog.lan_devices, catalog.router_trackers)
             return RouteResponse(True, body)
 
         m_member = re.match(r"^(?:设为在家|标记在家|在家)\s+(.+)$", cleaned)
@@ -674,7 +760,10 @@ class CommandRouter:
                     resp = self._query_status(catalog)
                     return RouteResponse(resp.ok, f"{tag}\n{resp.reply_text}")
                 if llm_res.intent == "household":
-                    return RouteResponse(True, f"{tag}\n{self._household.format_status(catalog.members, catalog.lan_devices)}")
+                    return RouteResponse(
+                        True,
+                        f"{tag}\n{self._household.format_status(catalog.members, catalog.lan_devices, catalog.router_trackers)}",
+                    )
                 if llm_res.intent == "mode" and llm_res.mode and catalog.resolve_mode_name(llm_res.mode):
                     resp = self._exec_mode(llm_res.mode, catalog, dry_run=dry_run)
                     return RouteResponse(resp.ok, f"{tag}\n{resp.reply_text}")

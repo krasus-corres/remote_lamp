@@ -292,39 +292,70 @@ class FeishuLampBot:
             self._stop_event.wait(interval)
 
     def _poll_lan_presence_loop(self) -> None:
-        """家庭局域网 Wi-Fi 后台巡检：
-        - 家里无人（全员 AWAY）时每 10 秒快检一次，任意成员连上家 Wi-Fi 立刻自动触发 arrive_home 开客厅大灯；
-        - 家里有人时每 30 秒巡检一次：探测到手机在线自动刷新在线时间并将漏报 AWAY 校准回 HOME；
-        - 记录每次 Wi-Fi 上/离线切换日志，但不单凭 ping 离线直接关灯关空调（防止手机息屏休眠不回 ping 误关灯）。
+        """家庭存在感知后台双引擎巡检：
+        - 优先引擎（权威）：若 devices.yaml 配置了华为路由器 router_trackers，每 15 秒读取 HA 路由器真实 Wi-Fi 关联状态：
+          * 手机息屏依然 home（0 误判），路由器重启 unavailable 自动跳过；
+          * 家里无人时任意人变为 home -> 15 秒内自动开客厅大灯；
+          * 全部成员均真实断连 not_home 超过宽限期（默认 5 分钟）-> 自动触发 leave_home 关全屋灯+空调并播报飞书。
+        - 备用引擎（未配置 router_trackers 时）：仅用局域网 IP 探测做「无人时连 Wi-Fi 自动回家开灯」与「在线自愈校准」，
+          不单凭 ping 离线直接关灯（防手机息屏休眠误关）。
         """
-        logger.info("已启动家庭局域网 Wi-Fi 后台巡检线程（有人30s / 无人10s快检，支持自动回家与在线校准）")
+        logger.info("已启动家庭存在感知后台巡检线程（优先使用华为路由器权威追踪，未配置时自动降级为 Wi-Fi 回家快检）")
         while not self._stop_event.is_set():
-            wait_sec = 30
+            wait_sec = 15
             try:
                 catalog = self.catalog_loader.get()
-                base_interval = max(15, min(30, catalog.lan_poll_interval_seconds))
-                effective_lan = self.household.get_effective_lan_devices(catalog.lan_devices)
-                if effective_lan:
-                    probe_res = probe_members_lan(effective_lan, list(catalog.members), aggressive=False)
-                    if probe_res:
-                        outcome = self.household.sync_lan_background(
+                if catalog.router_trackers:
+                    router_states = self.ha_client.get_router_tracker_states(
+                        catalog.router_trackers,
+                        list(catalog.members),
+                    )
+                    if router_states:
+                        outcome = self.household.sync_router_trackers(
                             catalog.members,
-                            probe_res,
-                            offline_grace_seconds=catalog.lan_offline_grace_seconds,
+                            router_states,
+                            offline_grace_seconds=catalog.router_offline_grace_seconds,
                             persist=True,
                         )
                         for line in outcome.logs:
                             logger.info("%s", line)
-
                         if outcome.trigger_mode == "arrive_home":
                             res = self.ha_client.run_mode(catalog, "arrive_home", dry_run=False)
                             msg = f"{outcome.notify_text}\n{res.format_summary()}"
-                            logger.info("局域网 Wi-Fi 触发回家模式完成 ok=%s", res.all_ok)
+                            logger.info("华为路由器触发回家模式完成 ok=%s", res.all_ok)
                             self._send_group_text(msg)
+                        elif outcome.trigger_mode == "leave_home":
+                            res = self.ha_client.run_mode(catalog, "leave_home", dry_run=False)
+                            msg = f"{outcome.notify_text}\n{res.format_summary()}"
+                            logger.info("华为路由器兜底触发离家模式完成 ok=%s", res.all_ok)
+                            self._send_group_text(msg)
+                    wait_sec = 15
+                else:
+                    base_interval = max(15, min(30, catalog.lan_poll_interval_seconds))
+                    effective_lan = self.household.get_effective_lan_devices(catalog.lan_devices)
+                    if effective_lan:
+                        probe_res = probe_members_lan(effective_lan, list(catalog.members), aggressive=False)
+                        if probe_res:
+                            outcome = self.household.sync_lan_background(
+                                catalog.members,
+                                probe_res,
+                                offline_grace_seconds=catalog.lan_offline_grace_seconds,
+                                persist=True,
+                            )
+                            for line in outcome.logs:
+                                logger.info("%s", line)
 
-                        wait_sec = 10 if outcome.all_away else base_interval
+                            if outcome.trigger_mode == "arrive_home":
+                                res = self.ha_client.run_mode(catalog, "arrive_home", dry_run=False)
+                                msg = f"{outcome.notify_text}\n{res.format_summary()}"
+                                logger.info("局域网 Wi-Fi 触发回家模式完成 ok=%s", res.all_ok)
+                                self._send_group_text(msg)
+
+                            wait_sec = 10 if outcome.all_away else base_interval
+                    else:
+                        wait_sec = base_interval
             except Exception:
-                logger.exception("局域网 Wi-Fi 巡检异常")
+                logger.exception("家庭存在感知巡检异常")
             self._stop_event.wait(wait_sec)
 
     def start(self) -> None:

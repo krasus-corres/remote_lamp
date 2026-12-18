@@ -71,6 +71,8 @@ class DeviceCatalog:
     devices: dict[str, str]
     modes: dict[str, ModeConfig]
     members: tuple[str, ...] = ()
+    router_trackers: dict[str, str] = field(default_factory=dict)
+    router_offline_grace_seconds: int = 300
     lan_devices: dict[str, str] = field(default_factory=dict)
     lan_poll_interval_seconds: int = 60
     lan_offline_grace_seconds: int = 600
@@ -220,10 +222,20 @@ def load_device_catalog(devices_path: Path = DEFAULT_DEVICES_PATH) -> DeviceCata
 
     raw_household = raw.get("household") or {}
     members = _as_str_tuple(raw_household.get("members")) if isinstance(raw_household, dict) else ()
+    router_trackers: dict[str, str] = {}
+    router_offline_grace = 300
     lan_devices: dict[str, str] = {}
     lan_poll_interval = 60
     lan_offline_grace = 600
     if isinstance(raw_household, dict):
+        raw_trackers = raw_household.get("router_trackers") or {}
+        if isinstance(raw_trackers, dict):
+            for k, v in raw_trackers.items():
+                mk = str(k).strip()
+                mv = str(v or "").strip()
+                if mk and mv:
+                    router_trackers[mk] = mv
+        router_offline_grace = max(60, int(raw_household.get("router_offline_grace_seconds", 300)))
         raw_lan = raw_household.get("lan_devices") or {}
         if isinstance(raw_lan, dict):
             for k, v in raw_lan.items():
@@ -238,6 +250,8 @@ def load_device_catalog(devices_path: Path = DEFAULT_DEVICES_PATH) -> DeviceCata
         devices=devices,
         modes=modes,
         members=members,
+        router_trackers=router_trackers,
+        router_offline_grace_seconds=router_offline_grace,
         lan_devices=lan_devices,
         lan_poll_interval_seconds=lan_poll_interval,
         lan_offline_grace_seconds=lan_offline_grace,

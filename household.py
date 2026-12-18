@@ -302,6 +302,131 @@ class HouseholdStateManager:
                 all_away=True,
             )
 
+    def sync_router_trackers(
+        self,
+        members: tuple[str, ...],
+        tracker_states: dict[str, bool | None],
+        offline_grace_seconds: int = 300,
+        persist: bool = True,
+        now_ts: float | None = None,
+    ) -> LanBackgroundOutcome:
+        """权威华为路由器 device_tracker 后台状态融合（手机息屏依然 home，0 息屏误判）：
+        - None（unavailable/unknown，如路由器重启）：跳过，绝不误判离家；
+        - True（home）：刷新在线时间并校准为 HOME；若家里原全员 AWAY，立即触发 arrive_home 开客厅大灯；
+        - False（not_home）：若全部登记成员均明确为 False 且连续断连 >= offline_grace_seconds，
+          自动置全员 AWAY 并触发 leave_home（全屋关灯+空调）。
+        """
+        ts = time.time() if now_ts is None else now_ts
+        now_s = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+        logs: list[str] = []
+        tracked = list(members)
+
+        with self._lock:
+            changed_disk = False
+            prev_states: dict[str, MemberZone] = {m: self.get_member_state(m) for m in tracked}
+            was_all_away = bool(tracked) and all(prev_states[m] == "AWAY" for m in tracked)
+            newly_arrived: list[str] = []
+
+            for name, state_val in tracker_states.items():
+                if state_val is None:
+                    continue
+                rec = dict(self._records.get(name) or {})
+                prev_state = self.get_member_state(name)
+                prev_online = rec.get("router_online")
+                rec["router_online"] = state_val
+                rec["router_checked_at"] = now_s
+
+                if state_val is True:
+                    if prev_online is False:
+                        logs.append(f"📡 路由器上线：「{name}」已连上华为子母路由 Wi-Fi")
+                    rec["last_router_home_ts"] = ts
+                    rec["last_router_home_at"] = now_s
+                    rec.pop("router_offline_since_ts", None)
+                    if prev_state != "HOME":
+                        rec["state"] = "HOME"
+                        rec["distance_m"] = 0
+                        rec["source"] = "router_wifi"
+                        rec["updated_at"] = now_s
+                        rec["updated_ts"] = ts
+                        newly_arrived.append(name)
+                        logs.append(f"📡 路由器校准：「{name}」连上家庭 Wi-Fi，状态由 {prev_state} 校准为 在家")
+                    changed_disk = True
+                else:
+                    if prev_online is not False:
+                        rec["router_offline_since_ts"] = ts
+                        logs.append(f"📴 路由器断连：「{name}」已离开华为子母路由 Wi-Fi")
+                        changed_disk = True
+                    elif "router_offline_since_ts" not in rec:
+                        rec["router_offline_since_ts"] = float(rec.get("last_router_home_ts") or ts)
+                        changed_disk = True
+                    elif "router_checked_at" not in self._records.get(name, {}):
+                        changed_disk = True
+
+                self._records[name] = rec
+
+            if was_all_away and newly_arrived:
+                if changed_disk and persist:
+                    self._save()
+                arriver = "、".join(newly_arrived)
+                return LanBackgroundOutcome(
+                    logs=tuple(logs),
+                    trigger_mode="arrive_home",
+                    notify_text=(
+                        f"📡 华为路由器检测到「{arriver}」已连上家庭 Wi-Fi\n"
+                        f"🏠 家里原为无人状态，首位成员归来，自动触发回家模式！"
+                    ),
+                    all_away=False,
+                )
+
+            cur_states: dict[str, MemberZone] = {m: self.get_member_state(m) for m in tracked}
+            all_away_now = bool(tracked) and all(cur_states[m] == "AWAY" for m in tracked)
+
+            # 检查是否全部登记成员均由路由器明确报告 not_home 且持续 >= offline_grace_seconds
+            if (
+                tracked
+                and not all_away_now
+                and all(tracker_states.get(m) is False for m in tracked)
+            ):
+                all_exceeded = True
+                for m in tracked:
+                    rec = self._records.get(m) or {}
+                    last_home = float(rec.get("last_router_home_ts") or 0.0)
+                    offline_since = float(rec.get("router_offline_since_ts") or 0.0)
+                    ref_ts = last_home if last_home > 0 else offline_since
+                    if ref_ts <= 0 or (ts - ref_ts) < offline_grace_seconds:
+                        all_exceeded = False
+                        break
+                if all_exceeded:
+                    mins = max(1, int(offline_grace_seconds // 60))
+                    for m in tracked:
+                        rec = dict(self._records.get(m) or {})
+                        rec["state"] = "AWAY"
+                        rec["source"] = "router_away"
+                        rec["router_online"] = False
+                        rec["updated_at"] = now_s
+                        rec["updated_ts"] = ts
+                        self._records[m] = rec
+                    if persist:
+                        self._save()
+                    logs.append(f"📡 路由器兜底触发离家：全体成员（{'、'.join(tracked)}）已真实断连超 {mins} 分钟")
+                    return LanBackgroundOutcome(
+                        logs=tuple(logs),
+                        trigger_mode="leave_home",
+                        notify_text=(
+                            f"📡 华为路由器确认全体成员（{'、'.join(tracked)}）已断连家庭 Wi-Fi 超过 {mins} 分钟\n"
+                            f"🏠 自动触发离家模式！"
+                        ),
+                        all_away=True,
+                    )
+
+            if changed_disk and persist:
+                self._save()
+
+            return LanBackgroundOutcome(
+                logs=tuple(logs),
+                all_away=all_away_now,
+            )
+
     def calibrate_members_on_event(
         self,
         members: tuple[str, ...],
@@ -309,14 +434,18 @@ class HouseholdStateManager:
         offline_grace_seconds: int = 600,
         exclude_user: str | None = None,
         persist: bool = True,
+        authoritative: bool = False,
     ) -> list[str]:
-        """在收到任意成员的离家/回家事件瞬间，基于实时局域网强探测校准其他成员状态：
+        """在收到任意成员的离家/回家事件瞬间，基于路由器真实关联或局域网探测校准其他成员状态：
         - 实时在线 -> 铁证在家，若原为 AWAY/UNKNOWN 立刻校准为 HOME；
-        - 实时离线且已超过 offline_grace_seconds 未在局域网出现 -> 清除历史假 HOME，校准为 AWAY。
+        - 实时离线 -> 若为权威路由器断连（authoritative=True）或已超过 offline_grace_seconds，
+          清除历史假 HOME，校准为 AWAY。
         """
         now_ts = time.time()
         now_s = self._now_str()
         notes: list[str] = []
+        tag = "📡 路由器校准" if authoritative else "📶 Wi-Fi校准"
+        src_name = "router_calibrated" if authoritative else "lan_calibrated"
 
         with self._lock:
             changed = False
@@ -328,39 +457,53 @@ class HouseholdStateManager:
 
                 rec = dict(self._records.get(name) or {})
                 prev_state = self.get_member_state(name)
-                rec["lan_online"] = is_online
-                rec["lan_checked_at"] = now_s
+                if authoritative:
+                    rec["router_online"] = is_online
+                    rec["router_checked_at"] = now_s
+                else:
+                    rec["lan_online"] = is_online
+                    rec["lan_checked_at"] = now_s
 
                 if is_online:
-                    rec["last_lan_seen_ts"] = now_ts
-                    rec["last_lan_seen_at"] = now_s
+                    if authoritative:
+                        rec["last_router_home_ts"] = now_ts
+                        rec["last_router_home_at"] = now_s
+                        rec.pop("router_offline_since_ts", None)
+                    else:
+                        rec["last_lan_seen_ts"] = now_ts
+                        rec["last_lan_seen_at"] = now_s
                     if prev_state != "HOME":
                         rec["state"] = "HOME"
                         rec["distance_m"] = 0
-                        rec["source"] = "lan_calibrated"
+                        rec["source"] = src_name
                         rec["updated_at"] = now_s
                         rec["updated_ts"] = now_ts
-                        notes.append(f"📶 Wi-Fi校准：「{name}」当前在家 Wi-Fi 在线，校准为 在家")
+                        notes.append(f"{tag}：「{name}」当前连在家里 Wi-Fi，校准为 在家")
                     changed = True
                 else:
-                    last_seen_ts = float(rec.get("last_lan_seen_ts") or 0.0)
+                    last_seen_ts = float(
+                        rec.get("last_router_home_ts" if authoritative else "last_lan_seen_ts") or 0.0
+                    )
                     last_ref_ts = max(last_seen_ts, self._parse_record_updated_ts(rec))
                     offline_secs = (now_ts - last_ref_ts) if last_ref_ts > 0 else float(offline_grace_seconds + 1)
 
-                    if prev_state == "HOME" and offline_secs >= offline_grace_seconds:
+                    if prev_state == "HOME" and (authoritative or offline_secs >= offline_grace_seconds):
                         rec["state"] = "AWAY"
-                        rec["source"] = "lan_calibrated"
+                        rec["source"] = src_name
                         rec["updated_at"] = now_s
                         rec["updated_ts"] = now_ts
-                        mins = int(offline_secs // 60)
-                        notes.append(f"📶 Wi-Fi校准：「{name}」已不在家 Wi-Fi（离线约 {mins} 分钟），历史在家状态校准为 离家")
+                        if authoritative:
+                            notes.append(f"{tag}：「{name}」已不在华为路由器连接列表，历史在家状态校准为 离家")
+                        else:
+                            mins = int(offline_secs // 60)
+                            notes.append(f"{tag}：「{name}」已不在家 Wi-Fi（离线约 {mins} 分钟），历史在家状态校准为 离家")
                         changed = True
-                    elif prev_state == "UNKNOWN" and offline_secs >= offline_grace_seconds:
+                    elif prev_state == "UNKNOWN" and (authoritative or offline_secs >= offline_grace_seconds):
                         rec["state"] = "AWAY"
-                        rec["source"] = "lan_calibrated"
+                        rec["source"] = src_name
                         rec["updated_at"] = now_s
                         rec["updated_ts"] = now_ts
-                        notes.append(f"📶 Wi-Fi校准：「{name}」未在家 Wi-Fi，校准为 离家")
+                        notes.append(f"{tag}：「{name}」未连接家里 Wi-Fi，校准为 离家")
                         changed = True
                     else:
                         changed = True
@@ -533,7 +676,12 @@ class HouseholdStateManager:
                 ),
             )
 
-    def format_status(self, members: tuple[str, ...], lan_devices: dict[str, str] | None = None) -> str:
+    def format_status(
+        self,
+        members: tuple[str, ...],
+        lan_devices: dict[str, str] | None = None,
+        router_trackers: dict[str, str] | None = None,
+    ) -> str:
         with self._lock:
             effective_lan = self._effective_lan_devices_unlocked(lan_devices)
             tracked = list(members)
@@ -560,21 +708,30 @@ class HouseholdStateManager:
                 extra_parts: list[str] = []
                 if src == "home_wifi":
                     extra_parts.append("手机Wi-Fi")
+                elif src in ("router_wifi", "router_away", "router_calibrated"):
+                    extra_parts.append("华为路由器")
                 elif src in ("lan_wifi", "lan_calibrated", "lan_wifi_away"):
                     extra_parts.append("局域网Wi-Fi" if src == "lan_wifi_away" else "局域网Wi-Fi校准")
                 elif dist is not None:
                     extra_parts.append(f"{int(round(float(dist)))}m")
                 if updated:
                     extra_parts.append(str(updated))
-                member_ip = effective_lan.get(m, "")
-                if member_ip:
-                    lan_flag = rec.get("lan_online")
-                    if lan_flag is True:
-                        extra_parts.append(f"Wi-Fi在线 {member_ip}")
-                    elif lan_flag is False:
-                        extra_parts.append(f"Wi-Fi离线 {member_ip}")
-                    else:
-                        extra_parts.append(f"已记IP {member_ip}")
+                if router_trackers and router_trackers.get(m):
+                    r_flag = rec.get("router_online")
+                    if r_flag is True:
+                        extra_parts.append("路由器在线")
+                    elif r_flag is False:
+                        extra_parts.append("路由器断连")
+                else:
+                    member_ip = effective_lan.get(m, "")
+                    if member_ip:
+                        lan_flag = rec.get("lan_online")
+                        if lan_flag is True:
+                            extra_parts.append(f"Wi-Fi在线 {member_ip}")
+                        elif lan_flag is False:
+                            extra_parts.append(f"Wi-Fi离线 {member_ip}")
+                        else:
+                            extra_parts.append(f"已记IP {member_ip}")
                 extra = f"（{' · '.join(extra_parts)}）" if extra_parts else ""
                 lines.append(f"- {m}：{label}{extra}")
 

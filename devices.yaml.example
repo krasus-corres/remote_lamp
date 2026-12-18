@@ -9,7 +9,13 @@ household:
   members:
     - 我
     - 老婆
-  # 可选：手动填写成员手机的局域网固定 IP；留空也完全可用（新版鸿蒙 App 会自动上报并由服务端动态学习）
+  # 推荐主引擎：华为路由器 Home Assistant 集成（ha-huawei-router）提供的 device_tracker 实体
+  # 读取路由器真实 Wi-Fi 关联表，手机息屏休眠依然在线（0 误判），全员真断连满 5 分钟兜底关灯关空调
+  router_trackers:
+    我: "device_tracker.member_1_phone"
+    老婆: "device_tracker.member_2_phone"
+  router_offline_grace_seconds: 300
+  # 备用：局域网 IP 探测（未配置 router_trackers 时由鸿蒙 App 自动上报学习）
   lan_devices:
     我: ""
     老婆: ""

@@ -182,6 +182,36 @@ class HomeAssistantClient:
         items = resp.json()
         return {item["entity_id"]: item for item in items if isinstance(item, dict) and "entity_id" in item}
 
+    def get_router_tracker_states(
+        self,
+        router_trackers: dict[str, str],
+        target_members: list[str] | None = None,
+    ) -> dict[str, bool | None]:
+        """从 Home Assistant 读取华为路由器 device_tracker 真实 Wi-Fi 关联状态。
+
+        返回值：
+        - True: 路由器明确报告 home（手机真实连在子母路由 Wi-Fi 上，即使息屏休眠也是 True）
+        - False: 路由器明确报告 not_home（手机已真实断开路由器 Wi-Fi）
+        - None: unavailable / unknown / missing（路由器重启或集成重载中，绝不误判离家）
+        """
+        if not router_trackers:
+            return {}
+        names = target_members if target_members is not None else list(router_trackers.keys())
+        needed = {m: router_trackers[m] for m in names if router_trackers.get(m)}
+        if not needed:
+            return {}
+        states = self.get_states_map()
+        results: dict[str, bool | None] = {}
+        for member, entity_id in needed.items():
+            raw = str((states.get(entity_id) or {}).get("state", "missing")).strip().lower()
+            if raw == "home":
+                results[member] = True
+            elif raw == "not_home":
+                results[member] = False
+            else:
+                results[member] = None
+        return results
+
     def get_device_statuses(self, catalog: DeviceCatalog) -> list[dict[str, str]]:
         """获取 devices.yaml 中所有已配置设备的实时状态（含空调温度/风速与灯光亮度/情景）。"""
         states = self.get_states_map()
