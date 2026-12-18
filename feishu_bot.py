@@ -292,14 +292,12 @@ class FeishuLampBot:
             self._stop_event.wait(interval)
 
     def _poll_lan_presence_loop(self) -> None:
-        """家庭局域网 Wi-Fi 独立双引擎巡检：
-        - 家里无人时每 10 秒快检一次，任意成员连上家 Wi-Fi 立刻自动触发 arrive_home 开客厅大灯；
-        - 家里有人时每 30 秒巡检一次，若全员连续离线 >= 宽限期（默认 10 分钟），经强力复核确认后：
-          * 白天（07:00~23:30）：自动触发 leave_home（关灯+关空调）并通知飞书群；
-          * 深夜（23:30~07:00）：仅关闭还亮着的 4 盏照明灯（绝不关睡眠空调、不改 AWAY 防凌晨误开灯）。
+        """家庭局域网 Wi-Fi 后台巡检：
+        - 家里无人（全员 AWAY）时每 10 秒快检一次，任意成员连上家 Wi-Fi 立刻自动触发 arrive_home 开客厅大灯；
+        - 家里有人时每 30 秒巡检一次：探测到手机在线自动刷新在线时间并将漏报 AWAY 校准回 HOME；
+        - 记录每次 Wi-Fi 上/离线切换日志，但不单凭 ping 离线直接关灯关空调（防止手机息屏休眠不回 ping 误关灯）。
         """
-        logger.info("已启动家庭局域网 Wi-Fi 独立双引擎巡检线程（有人30s / 无人10s快检，支持自动回家与离线兜底离家）")
-        last_night_lights_off_ts = 0.0
+        logger.info("已启动家庭局域网 Wi-Fi 后台巡检线程（有人30s / 无人10s快检，支持自动回家与在线校准）")
         while not self._stop_event.is_set():
             wait_sec = 30
             try:
@@ -323,69 +321,6 @@ class FeishuLampBot:
                             msg = f"{outcome.notify_text}\n{res.format_summary()}"
                             logger.info("局域网 Wi-Fi 触发回家模式完成 ok=%s", res.all_ok)
                             self._send_group_text(msg)
-                        elif outcome.need_leave_confirm:
-                            is_sleep = self._is_sleep_hours()
-                            # 深夜每 4 小时至多检查关一次遗留照明灯，避免循环干扰
-                            if is_sleep and (time.time() - last_night_lights_off_ts) < 4 * 3600:
-                                pass
-                            else:
-                                # 触发前必须对全员执行一轮强力 TCP+ICMP 复核，杜绝单次丢包误判
-                                confirm_res = probe_members_lan(
-                                    effective_lan,
-                                    list(catalog.members),
-                                    aggressive=True,
-                                )
-                                if confirm_res and all(confirm_res.get(m) is False for m in catalog.members):
-                                    commit = self.household.commit_lan_all_offline_leave(
-                                        catalog.members,
-                                        is_sleep_hours=is_sleep,
-                                        offline_grace_seconds=catalog.lan_offline_grace_seconds,
-                                        persist=True,
-                                    )
-                                    for line in commit.logs:
-                                        logger.info("%s", line)
-                                    if commit.trigger_mode == "leave_home":
-                                        res = self.ha_client.run_mode(catalog, "leave_home", dry_run=False)
-                                        msg = f"{commit.notify_text}\n{res.format_summary()}"
-                                        logger.info("局域网 Wi-Fi 兜底触发离家模式完成 ok=%s", res.all_ok)
-                                        self._send_group_text(msg)
-                                    elif commit.trigger_mode == "night_lights_off":
-                                        last_night_lights_off_ts = time.time()
-                                        # 仅关还亮着的照明灯（排除空调、晒龟灯、电梯），若全已关则静默不打扰
-                                        light_names = [
-                                            dev
-                                            for dev in catalog.modes.get("leave_home").turn_off
-                                            if catalog.devices.get(dev, "").startswith("light.")
-                                        ] if "leave_home" in catalog.modes else []
-                                        if light_names:
-                                            states = self.ha_client.get_states_map()
-                                            on_lights = [
-                                                dev
-                                                for dev in light_names
-                                                if str((states.get(catalog.devices[dev]) or {}).get("state", "")).lower()
-                                                == "on"
-                                            ]
-                                            if on_lights:
-                                                results = self.ha_client.execute_actions_verified(
-                                                    catalog,
-                                                    [(d, "off") for d in on_lights],
-                                                    dry_run=False,
-                                                )
-                                                lines = [commit.notify_text]
-                                                for r in results:
-                                                    icon = "✅" if r.ok else "❌"
-                                                    lines.append(f"- {icon} 关闭 {r.device_name}（{r.detail}）")
-                                                self._send_group_text("\n".join(lines))
-                                else:
-                                    # 强力复核发现有人在线，立刻把在线成员同步回 HOME
-                                    recheck = self.household.sync_lan_background(
-                                        catalog.members,
-                                        confirm_res,
-                                        offline_grace_seconds=catalog.lan_offline_grace_seconds,
-                                        persist=True,
-                                    )
-                                    for line in recheck.logs:
-                                        logger.info("%s", line)
 
                         wait_sec = 10 if outcome.all_away else base_interval
             except Exception:
