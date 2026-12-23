@@ -297,8 +297,8 @@ class FeishuLampBot:
                         self.executor.submit(self._process_event_async, msg_id, text)
             except Exception as exc:
                 consecutive_errors += 1
-                wait_sec = min(30.0, interval * (2 ** min(consecutive_errors - 1, 3)))
-                if consecutive_errors <= 2 or consecutive_errors % 10 == 0:
+                wait_sec = min(60.0, interval * (2 ** min(consecutive_errors - 1, 5)))
+                if consecutive_errors == 1 or consecutive_errors % 60 == 0:
                     logger.warning(
                         "轮询私人群网络异常 (连续第%d次，%.0fs后重试): %s",
                         consecutive_errors,
@@ -310,14 +310,15 @@ class FeishuLampBot:
 
     def _integration_watchdog_loop(self) -> None:
         """Home Assistant 集成自愈看门狗：
-        1. 检测到断网刚恢复（network_recovered_event）时，等待 15s 后立刻检查是否有设备/路由器仍卡在 unavailable，
+        1. 检测到断网刚恢复（network_recovered_event）时，等待 15s 后检查是否有设备/路由器仍卡在 unavailable，
            若有则原地热重载 xiaomi_home / huawei_router；
         2. 日常每 60s 轻检一次：若任意配置米家设备或全部路由器追踪实体连续 unavailable >= 3 分钟，
-           自动原地热重载对应集成（全局 15 分钟冷却，绝不频繁重载）。
+           自动原地热重载对应集成（全局冷却 4 小时 = 14400s，断网期间不频繁重试，保证以天为单位稳妥自愈）。
         """
-        logger.info("已启动 Home Assistant 集成断网自愈看门狗线程（假离线 3 分钟自动热重载，冷却 15 分钟）")
+        logger.info("已启动 Home Assistant 集成断网自愈看门狗线程（假离线自动热重载，冷却 4 小时）")
         xiaomi_offline_since = 0.0
         router_offline_since = 0.0
+        watchdog_cooldown_sec = 4 * 3600.0
 
         while not self._stop_event.is_set():
             recovered_now = self._network_recovered_event.is_set()
@@ -345,15 +346,10 @@ class FeishuLampBot:
                     offline_secs = now - xiaomi_offline_since
                     if recovered_now or offline_secs >= 180.0:
                         names_str = "、".join(n for n, _ in offline_devices)
-                        logger.warning(
-                            "检测到米家设备离线（%s，持续 %.0fs），尝试自动热重载 xiaomi_home 集成...",
-                            names_str,
-                            offline_secs,
-                        )
                         reloaded = self.ha_client.reload_integration_for_entity(
                             offline_devices[0][1],
                             group_key="xiaomi_home",
-                            cooldown_seconds=900.0,
+                            cooldown_seconds=watchdog_cooldown_sec,
                             wait_seconds=5.0,
                         )
                         if reloaded:
@@ -368,7 +364,7 @@ class FeishuLampBot:
                                 logger.info("✅ 自动热重载 xiaomi_home 成功，此前离线设备（%s）已全部恢复在线！", names_str)
                                 xiaomi_offline_since = 0.0
                             else:
-                                logger.warning("自动热重载 xiaomi_home 后仍有离线设备：%s（15分钟冷却后再检）", "、".join(still_off))
+                                logger.warning("自动热重载 xiaomi_home 后仍有离线设备：%s（4小时冷却后再试）", "、".join(still_off))
                 else:
                     xiaomi_offline_since = 0.0
 
@@ -385,17 +381,14 @@ class FeishuLampBot:
                             router_offline_since = now
                         offline_secs = now - router_offline_since
                         if recovered_now or offline_secs >= 180.0:
-                            logger.warning(
-                                "检测到华为路由器追踪实体全部不可用（持续 %.0fs），尝试自动热重载 huawei_router 集成...",
-                                offline_secs,
-                            )
                             reloaded = self.ha_client.reload_integration_for_entity(
                                 router_eids[0],
                                 group_key="huawei_router",
-                                cooldown_seconds=900.0,
+                                cooldown_seconds=watchdog_cooldown_sec,
                                 wait_seconds=5.0,
                             )
                             if reloaded:
+                                logger.info("已触发 huawei_router 集成热重载（4小时冷却）")
                                 router_offline_since = 0.0
                     else:
                         router_offline_since = 0.0
