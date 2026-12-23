@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import logging
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -9,6 +11,8 @@ from typing import Any, Literal
 import requests
 
 from config import AppSettings, DeviceCatalog
+
+logger = logging.getLogger("remote_lamp.ha")
 
 ActionType = Literal["on", "off", "toggle", "set"]
 
@@ -141,6 +145,8 @@ class HomeAssistantClient:
         self._base_url = settings.ha_url
         self._timeout = settings.request_timeout
         self._has_token = settings.has_ha_token
+        self._reload_lock = threading.Lock()
+        self._last_reload_ts: dict[str, float] = {}
         self._session = requests.Session()
         self._session.headers.update(
             {
@@ -555,6 +561,48 @@ class HomeAssistantClient:
         except requests.RequestException:
             pass
 
+    def reload_integration_for_entity(
+        self,
+        entity_id: str,
+        group_key: str = "xiaomi_home",
+        cooldown_seconds: float = 300.0,
+        wait_seconds: float = 4.0,
+        force: bool = False,
+    ) -> bool:
+        """通过 Home Assistant 官方 homeassistant.reload_config_entry 原地热重载所属集成（无需重启 Docker）。
+
+        用于解决路由器断网恢复后 ha_xiaomi_home / huawei_router 内部订阅卡死导致的假离线（unavailable）。
+        内置按 group_key 的冷却时间，防止频繁重载。
+        """
+        if not entity_id or not self._has_token:
+            return False
+
+        now = time.monotonic()
+        with self._reload_lock:
+            last_ts = self._last_reload_ts.get(group_key, 0.0)
+            if not force and cooldown_seconds > 0 and (now - last_ts) < cooldown_seconds:
+                return False
+            self._last_reload_ts[group_key] = now
+
+        try:
+            resp = self._session.post(
+                f"{self._base_url}/api/services/homeassistant/reload_config_entry",
+                json={"entity_id": entity_id},
+                timeout=max(self._timeout, 15.0),
+            )
+            ok = 200 <= resp.status_code < 300
+        except requests.RequestException as exc:
+            logger.warning("热重载 HA 集成失败 (group=%s entity=%s): %s", group_key, entity_id, type(exc).__name__)
+            return False
+
+        if ok:
+            logger.info("已触发 HA 集成原地热重载 (group=%s entity=%s)，等待 %.1fs 恢复...", group_key, entity_id, wait_seconds)
+            if wait_seconds > 0:
+                time.sleep(wait_seconds)
+        else:
+            logger.warning("热重载 HA 集成返回异常 HTTP %s (group=%s entity=%s)", resp.status_code, group_key, entity_id)
+        return ok
+
     def execute_actions_verified(
         self,
         catalog: DeviceCatalog,
@@ -604,6 +652,14 @@ class HomeAssistantClient:
                         "脉冲按钮按完会自动恢复，无需关闭",
                     )
                     continue
+                if cur_state in ("unavailable", "unknown", "missing") and not dry_run:
+                    # 脉冲开关（电梯）若假离线，先尝试热重载一次集成拉活后再触发呼梯
+                    if self.reload_integration_for_entity(entity_id, group_key="xiaomi_home", cooldown_seconds=300.0):
+                        try:
+                            refreshed_map = self.get_states_map()
+                            cur_state = str((refreshed_map.get(entity_id) or {}).get("state", "missing")).lower()
+                        except Exception:
+                            pass
                 if cur_state in ("unavailable", "unknown", "missing") and not dry_run:
                     final_results[idx] = ActionResult(
                         dev_name,
@@ -689,10 +745,21 @@ class HomeAssistantClient:
 
         # 第二轮（最后一次）：仅对首轮未达标的设备即时补发 1 次
         if need_retry:
+            # 若存在假离线（unavailable）设备，优先尝试原地热重载一次小米集成（5分钟防抖冷却）再补发控制！
+            offline_items = [item for item in need_retry if item[6] in ("unavailable", "unknown", "missing")]
+            if offline_items:
+                reloaded = self.reload_integration_for_entity(
+                    offline_items[0][2],
+                    group_key="xiaomi_home",
+                    cooldown_seconds=300.0,
+                    wait_seconds=4.0,
+                )
+                if not reloaded:
+                    for item in offline_items:
+                        self._try_refresh_entity(item[2])
+
             still_pending: list[tuple[int, str, str, ActionType, str, str]] = []
             for idx, dev_name, entity_id, action, pre_state, pre_last_changed, first_state in need_retry:
-                if first_state in ("unavailable", "unknown", "missing"):
-                    self._try_refresh_entity(entity_id)
                 retry_res = self.call_entity_action(dev_name, entity_id, action, dry_run=False)
                 if not retry_res.ok:
                     final_results[idx] = ActionResult(

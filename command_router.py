@@ -640,6 +640,9 @@ class CommandRouter:
         if lower in ("状态", "status", "查状态", "查灯状态", "看看灯状态", "查看状态", "看下状态", "灯开着吗"):
             return self._query_status(catalog)
 
+        if lower in ("恢复设备", "重载米家", "重载集成", "刷新米家", "重连米家", "重启米家", "修复离线"):
+            return self._reload_integrations(catalog, dry_run=dry_run)
+
         if lower in ("列表", "设备", "模式", "list"):
             return RouteResponse(True, self._format_catalog(catalog))
 
@@ -882,6 +885,38 @@ class CommandRouter:
     ) -> RouteResponse:
         return self._exec_commands([DeviceCommand(device_name=n, action=a) for n, a in actions], catalog, dry_run=dry_run)
 
+    def _reload_integrations(self, catalog: DeviceCatalog, dry_run: bool = False) -> RouteResponse:
+        """手动热重载 Home Assistant 中的米家与华为路由器集成（解决断网后假离线卡死）。"""
+        if dry_run:
+            return RouteResponse(True, "[演练] 将热重载 xiaomi_home 与 huawei_router 集成并刷新全屋设备状态。")
+
+        reloaded_parts: list[str] = []
+        first_device_eid = next(iter(catalog.devices.values()), "")
+        if first_device_eid:
+            ok_mi = self._ha.reload_integration_for_entity(
+                first_device_eid,
+                group_key="xiaomi_home",
+                cooldown_seconds=0,
+                wait_seconds=5.0,
+                force=True,
+            )
+            reloaded_parts.append(f"米家集成（xiaomi_home）：{'✅ 已热重载' if ok_mi else '❌ 重载失败'}")
+
+        first_router_eid = next(iter(catalog.router_trackers.values()), "")
+        if first_router_eid:
+            ok_hw = self._ha.reload_integration_for_entity(
+                first_router_eid,
+                group_key="huawei_router",
+                cooldown_seconds=0,
+                wait_seconds=3.0,
+                force=True,
+            )
+            reloaded_parts.append(f"华为路由器集成（huawei_router）：{'✅ 已热重载' if ok_hw else '❌ 重载失败'}")
+
+        status_resp = self._query_status(catalog)
+        header = "🔄 集成热重载完成：\n" + "\n".join(f"- {p}" for p in reloaded_parts)
+        return RouteResponse(status_resp.ok, f"{header}\n\n{status_resp.reply_text}")
+
     def _query_status(self, catalog: DeviceCatalog) -> RouteResponse:
         try:
             rows = self._ha.get_device_statuses(catalog)
@@ -923,7 +958,7 @@ class CommandRouter:
             "   - 电梯 & 晒龟灯：「叫电梯」「呼梯」「关电梯」「开晒龟灯」「给乌龟开灯」「关乌龟灯」\n"
             "2. 手动触发模式：发送「离家」「回家」或「模式 <模式名>」\n"
             f"   当前模式：{mode_names}（自动离家/回家绝不碰电梯与晒龟灯）\n"
-            "3. 查询设备状态（含空调温度/风速、灯光亮度）：发送「状态」\n"
+            "3. 查询设备状态（含空调温度/风速、灯光亮度）：发送「状态」；断网恢复急救发送「恢复设备」\n"
             f"4. 多成员家庭状态（当前成员：{members}）：\n"
             "   发送「家庭」「校准」查看谁在家/Wi-Fi在线；「设为在家/离家 <成员>」手动修正\n"
             "5. 查看设备与模式清单：发送「列表」"

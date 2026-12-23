@@ -40,7 +40,7 @@ class AppSettings:
     ollama_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "qwen3.5:4b"
     ollama_enabled: bool = True
-    ollama_timeout: float = 15.0
+    ollama_timeout: float = 25.0
     request_timeout: float = 10.0
     geofence_cooldown_seconds: int = 30
 
@@ -140,7 +140,7 @@ def load_settings(env_path: Path = DEFAULT_ENV_PATH) -> AppSettings:
     ollama_url = get_val("REMOTE_LAMP_OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
     ollama_model = get_val("REMOTE_LAMP_OLLAMA_MODEL", "qwen3.5:4b")
     ollama_enabled = get_val("REMOTE_LAMP_OLLAMA_ENABLED", "true").lower() not in ("0", "false", "no", "off")
-    ollama_timeout = float(get_val("REMOTE_LAMP_OLLAMA_TIMEOUT", "15"))
+    ollama_timeout = float(get_val("REMOTE_LAMP_OLLAMA_TIMEOUT", "25"))
 
     timeout = float(get_val("HA_REQUEST_TIMEOUT", "10"))
     cooldown = int(get_val("GEOFENCE_COOLDOWN_SECONDS", "30"))
