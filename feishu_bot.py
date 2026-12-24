@@ -464,8 +464,8 @@ class FeishuLampBot:
                                     self._send_group_text(msg)
                                     all_away_now = False
 
-                    # 在家时 30s 轻量轮询（省算力、不做 ping）；全员离家时 10s 快检迎接回家
-                    wait_sec = 10 if all_away_now else 30
+                    # 在家时 2 分钟（120s）轻量轮询省算力（不做 ping）；全员离家时 10s 快检迎接回家
+                    wait_sec = 10 if all_away_now else 120
                 else:
                     base_interval = max(15, min(30, catalog.lan_poll_interval_seconds))
                     effective_lan = self.household.get_effective_lan_devices(catalog.lan_devices)

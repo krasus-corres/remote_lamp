@@ -426,10 +426,6 @@ class CommandRouter:
         if not c:
             return []
 
-        # 0. 常用情景直通（0 秒极速命中：睡觉关照明灯，绝不碰空调/晒龟灯/电梯）
-        if re.match(r"^(?:我(?:们)?(?:要|准备|想|打算)?(?:睡觉|睡|休息)|晚安|睡觉)$", c):
-            return [DeviceCommand(device_name=d, action="off") for d in ALL_LIGHTS if d in catalog.devices]
-
         # 1. 电梯语音快捷句式（全面开放）
         if "电梯" in catalog.devices:
             if re.match(r"^(?:叫|按|呼|打|开|启动|来个|叫个|叫一下|按一下|帮我叫).*?电梯$", c) or c in ("呼梯", "叫梯", "按梯"):
@@ -729,8 +725,21 @@ class CommandRouter:
         if catalog.resolve_mode_name(cleaned):
             return self._exec_mode(cleaned, catalog, dry_run=dry_run)
 
-        # 第一级增强口语规则：支持单句多动作（含排除词时跳过规则直接交由大模型深度语义理解）
+        # 第一级增强口语规则：
         has_exclusion = any(w in text for w in EXCLUSION_WORDS)
+
+        # 睡眠直通规则：无论句子多长，只要提到「睡」（睡觉/睡了/睡）或「晚安」且无排除词、非说「乌龟睡觉」，
+        # 0 秒直接关闭全部 4 盏照明灯 + 4 台空调（绝不碰晒龟灯与电梯）
+        if (
+            ("睡" in text or "晚安" in text)
+            and not has_exclusion
+            and not any(k in text for k in ("乌龟", "晒龟", "龟灯"))
+        ):
+            sleep_cmds = [DeviceCommand(device_name=d, action="off") for d in ALL_LIGHTS_AND_ACS if d in catalog.devices]
+            if sleep_cmds:
+                return self._exec_commands(sleep_cmds, catalog, dry_run=dry_run)
+
+        # 支持单句多动作（含排除词时跳过规则直接交由大模型深度语义理解）
         clauses = [c.strip() for c in re.split(r"[，,。；;！!]|顺便|然后|并且|同时", text) if c.strip()]
         planned_commands: list[DeviceCommand] = []
         if clauses and not has_exclusion:
