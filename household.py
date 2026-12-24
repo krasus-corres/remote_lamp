@@ -189,6 +189,8 @@ class HouseholdStateManager:
                         rec["source"] = "lan_wifi"
                         rec["updated_at"] = now_s
                         rec["updated_ts"] = ts
+                        if rec.get("router_online") is not True:
+                            rec["awaiting_router_arrival"] = True
                         newly_arrived.append(name)
                         logs.append(f"📶 局域网校准：「{name}」已连上家里 Wi-Fi，状态由 {prev_state} 校准为 在家")
                     changed_disk = True
@@ -339,6 +341,8 @@ class HouseholdStateManager:
                 if state_val is True:
                     if prev_online is False:
                         logs.append(f"📡 路由器上线：「{name}」已连上华为子母路由 Wi-Fi")
+                    if rec.pop("awaiting_router_arrival", None):
+                        logs.append(f"📡 路由器确认到家：「{name}」已连上家庭 Wi-Fi，离家检测已重新上膛")
                     rec["last_router_home_ts"] = ts
                     rec["last_router_home_at"] = now_s
                     rec.pop("router_offline_since_ts", None)
@@ -382,6 +386,8 @@ class HouseholdStateManager:
             all_away_now = bool(tracked) and all(cur_states[m] == "AWAY" for m in tracked)
 
             # 检查是否全部登记成员均由路由器明确报告 not_home 且持续 >= offline_grace_seconds
+            # 严格边沿状态机原则：只要任意成员处于 awaiting_router_arrival（手机围栏刚触发回家，人正在路上还没连上 Wi-Fi），
+            # 路由器绝对不触发离家关灯，必须等路由器先检测到他真实到家（home）后，才为下一次离家上膛！
             if (
                 tracked
                 and not all_away_now
@@ -390,19 +396,14 @@ class HouseholdStateManager:
                 all_exceeded = True
                 for m in tracked:
                     rec = self._records.get(m) or {}
+                    if rec.get("awaiting_router_arrival"):
+                        all_exceeded = False
+                        break
                     last_home = float(rec.get("last_router_home_ts") or 0.0)
                     offline_since = float(rec.get("router_offline_since_ts") or 0.0)
                     updated_ts = self._parse_record_updated_ts(rec)
-                    src = str(rec.get("source") or "")
-                    # 若成员刚由手机围栏/Wi-Fi 触发回家（人还在进小区/车库/电梯，尚未连上家 Wi-Fi），
-                    # 以 max(last_home, updated_ts) 起算并给予至少 10 分钟进门缓冲，绝不反手把刚开的灯关掉！
-                    required_grace = (
-                        max(offline_grace_seconds, 600)
-                        if src in ("gnss_fence", "geofence", "home_wifi")
-                        else offline_grace_seconds
-                    )
                     ref_ts = max(last_home, updated_ts) if (last_home > 0 or updated_ts > 0) else offline_since
-                    if ref_ts <= 0 or (ts - ref_ts) < required_grace:
+                    if ref_ts <= 0 or (ts - ref_ts) < offline_grace_seconds:
                         all_exceeded = False
                         break
                 if all_exceeded:
@@ -593,8 +594,14 @@ class HouseholdStateManager:
                     rec["last_lan_seen_ts"] = now_ts
                     rec["last_lan_seen_at"] = now_s
                     rec["lan_online"] = True
+                    rec.pop("awaiting_router_arrival", None)
+                elif target_state == "HOME" and source in ("gnss_fence", "geofence"):
+                    # 手机围栏触发回家，若路由器尚未看到在线，则挂起等待路由器先看到 home 后再为下一次离家上膛
+                    if rec.get("router_online") is not True:
+                        rec["awaiting_router_arrival"] = True
                 elif target_state == "AWAY":
                     rec["lan_online"] = False
+                    rec.pop("awaiting_router_arrival", None)
                 self._records[user] = rec
                 self._save()
 

@@ -426,6 +426,10 @@ class CommandRouter:
         if not c:
             return []
 
+        # 0. 常用情景直通（0 秒极速命中：睡觉关照明灯，绝不碰空调/晒龟灯/电梯）
+        if re.match(r"^(?:我(?:们)?(?:要|准备|想|打算)?(?:睡觉|睡|休息)|晚安|睡觉)$", c):
+            return [DeviceCommand(device_name=d, action="off") for d in ALL_LIGHTS if d in catalog.devices]
+
         # 1. 电梯语音快捷句式（全面开放）
         if "电梯" in catalog.devices:
             if re.match(r"^(?:叫|按|呼|打|开|启动|来个|叫个|叫一下|按一下|帮我叫).*?电梯$", c) or c in ("呼梯", "叫梯", "按梯"):
@@ -732,13 +736,13 @@ class CommandRouter:
         if clauses and not has_exclusion:
             all_clauses_ok = True
             for clause in clauses:
+                # 多子句连说时，先跳过纯情景铺垫（如「我要睡觉了，把空调和灯都关」），避免与后续明确设备重复
+                raw_c = TRAILING_FILLER_RE.sub("", clause.strip()).strip()
+                if len(clauses) > 1 and PREAMBLE_CLAUSE_RE.match(raw_c):
+                    continue
                 parsed = self._try_parse_spoken_clause(clause, catalog)
                 if parsed:
                     planned_commands.extend(parsed)
-                    continue
-                # 容忍纯情景铺垫子句（如「我要睡觉了，把空调和灯都关」）
-                raw_c = TRAILING_FILLER_RE.sub("", clause.strip()).strip()
-                if PREAMBLE_CLAUSE_RE.match(raw_c):
                     continue
                 all_clauses_ok = False
                 break
