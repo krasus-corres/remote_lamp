@@ -392,8 +392,17 @@ class HouseholdStateManager:
                     rec = self._records.get(m) or {}
                     last_home = float(rec.get("last_router_home_ts") or 0.0)
                     offline_since = float(rec.get("router_offline_since_ts") or 0.0)
-                    ref_ts = last_home if last_home > 0 else offline_since
-                    if ref_ts <= 0 or (ts - ref_ts) < offline_grace_seconds:
+                    updated_ts = self._parse_record_updated_ts(rec)
+                    src = str(rec.get("source") or "")
+                    # 若成员刚由手机围栏/Wi-Fi 触发回家（人还在进小区/车库/电梯，尚未连上家 Wi-Fi），
+                    # 以 max(last_home, updated_ts) 起算并给予至少 10 分钟进门缓冲，绝不反手把刚开的灯关掉！
+                    required_grace = (
+                        max(offline_grace_seconds, 600)
+                        if src in ("gnss_fence", "geofence", "home_wifi")
+                        else offline_grace_seconds
+                    )
+                    ref_ts = max(last_home, updated_ts) if (last_home > 0 or updated_ts > 0) else offline_since
+                    if ref_ts <= 0 or (ts - ref_ts) < required_grace:
                         all_exceeded = False
                         break
                 if all_exceeded:

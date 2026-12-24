@@ -420,6 +420,7 @@ class FeishuLampBot:
                         catalog.router_trackers,
                         list(catalog.members),
                     )
+                    all_away_now = False
                     if router_states:
                         outcome = self.household.sync_router_trackers(
                             catalog.members,
@@ -427,6 +428,7 @@ class FeishuLampBot:
                             offline_grace_seconds=catalog.router_offline_grace_seconds,
                             persist=True,
                         )
+                        all_away_now = outcome.all_away
                         for line in outcome.logs:
                             logger.info("%s", line)
                         if outcome.trigger_mode == "arrive_home":
@@ -439,7 +441,30 @@ class FeishuLampBot:
                             msg = f"{outcome.notify_text}\n{res.format_summary()}"
                             logger.info("华为路由器兜底触发离家模式完成 ok=%s", res.all_ok)
                             self._send_group_text(msg)
-                    wait_sec = 15
+
+                    # 家里全员无人时，叠加 10 秒局域网 IP 回家快检（绕过路由器插件 30~60s 刷新延迟；仅用于开灯，绝不用于关灯）
+                    if all_away_now:
+                        effective_lan = self.household.get_effective_lan_devices(catalog.lan_devices)
+                        if effective_lan:
+                            fast_probe = probe_members_lan(effective_lan, list(catalog.members), aggressive=False)
+                            online_only = {k: True for k, v in fast_probe.items() if v is True}
+                            if online_only:
+                                fast_out = self.household.sync_lan_background(
+                                    catalog.members,
+                                    online_only,
+                                    offline_grace_seconds=catalog.lan_offline_grace_seconds,
+                                    persist=True,
+                                )
+                                for line in fast_out.logs:
+                                    logger.info("%s", line)
+                                if fast_out.trigger_mode == "arrive_home":
+                                    res = self.ha_client.run_mode(catalog, "arrive_home", dry_run=False)
+                                    msg = f"{fast_out.notify_text}\n{res.format_summary()}"
+                                    logger.info("局域网快检触发回家模式完成 ok=%s", res.all_ok)
+                                    self._send_group_text(msg)
+                                    all_away_now = False
+
+                    wait_sec = 10 if all_away_now else 15
                 else:
                     base_interval = max(15, min(30, catalog.lan_poll_interval_seconds))
                     effective_lan = self.household.get_effective_lan_devices(catalog.lan_devices)
